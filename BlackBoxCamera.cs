@@ -28,6 +28,82 @@ public sealed class BlackBoxCameraMonitor : IDisposable
     private static string? _modelPathCache;
     private static readonly object _modelLock = new object();
 
+    private static readonly object _frameBufferLock = new object();
+    private static Mat? _latestFrameMat;
+    private static long _latestFrameTimestamp;
+
+    public static bool IsFrameAvailable
+    {
+        get
+        {
+            lock (_frameBufferLock)
+            {
+                return _latestFrameMat != null && !_latestFrameMat.IsDisposed && !_latestFrameMat.Empty();
+            }
+        }
+    }
+
+    public static long LatestFrameTimestamp
+    {
+        get
+        {
+            lock (_frameBufferLock) { return _latestFrameTimestamp; }
+        }
+    }
+
+    public static byte[]? GetLatestFrameJpeg(int quality = 85)
+    {
+        Mat? copy = null;
+        lock (_frameBufferLock)
+        {
+            if (_latestFrameMat == null || _latestFrameMat.IsDisposed || _latestFrameMat.Empty()) return null;
+            copy = _latestFrameMat.Clone();
+        }
+        if (copy == null) return null;
+        using (copy)
+        {
+            try
+            {
+                int q = Math.Clamp(quality, 10, 100);
+                var p = new int[] { (int)ImwriteFlags.JpegQuality, q };
+                Cv2.ImEncode(".jpg", copy, out byte[] buf, p);
+                return buf;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    public static bool SaveLatestFrame(string outputPath, int quality = 85)
+    {
+        if (string.IsNullOrWhiteSpace(outputPath)) return false;
+        byte[]? bytes = GetLatestFrameJpeg(quality);
+        if (bytes == null || bytes.Length == 0) return false;
+        try
+        {
+            string? dir = System.IO.Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrWhiteSpace(dir)) System.IO.Directory.CreateDirectory(dir);
+            System.IO.File.WriteAllBytes(outputPath, bytes);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void ClearLatestFrame()
+    {
+        lock (_frameBufferLock)
+        {
+            _latestFrameMat?.Dispose();
+            _latestFrameMat = null;
+            _latestFrameTimestamp = 0;
+        }
+    }
+
     public bool Available => _available;
     public bool HasFace => _hasFace;
     public int FaceCount => _faceCount;
@@ -103,6 +179,7 @@ public sealed class BlackBoxCameraMonitor : IDisposable
             try { t.Join(2500); } catch { }
         }
         _thread = null;
+        ClearLatestFrame();
         _available = false;
         _hasFace = false;
         _faceCount = 0;
@@ -278,6 +355,14 @@ public sealed class BlackBoxCameraMonitor : IDisposable
                         consecutiveReadFails = 0;
                         backoffMs = 500;
                         _available = true;
+
+                        // 内存帧共享暂存：轻量克隆供抓拍服务 0 毫秒秒级获取，彻底消灭物理硬件争抢
+                        lock (_frameBufferLock)
+                        {
+                            _latestFrameMat?.Dispose();
+                            _latestFrameMat = frame.Clone();
+                            _latestFrameTimestamp = Environment.TickCount64;
+                        }
 
                         using (var resized = new Mat())
                         using (var faces = new Mat())
