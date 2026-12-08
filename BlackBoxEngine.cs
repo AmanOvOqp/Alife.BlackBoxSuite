@@ -480,7 +480,7 @@ public partial class BlackBoxEngine : IDisposable
                     CheckIdleState();
                 }
 
-                if (_config.EnableAudioWatch && tickCounter % Math.Max(1, _config.AudioCheckIntervalSeconds) == 0)
+                if (_config.EnableAudioWatch)
                 {
                     CheckAudioPeak();
                 }

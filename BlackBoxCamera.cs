@@ -259,13 +259,10 @@ public sealed class BlackBoxCameraMonitor : IDisposable
     {
         VideoCapture? cap = null;
         FaceDetectorYN? detector = null;
-        string? modelPath = LocateModel();
+        Mat? prevGraySmall = null;
         int backoffMs = 500;
         int consecutiveReadFails = 0;
-
-        // 单帧检测耗时约 25ms，强制 OpenCV 锁定单线程，彻底根除 16 核并发算力争抢
-        try { Cv2.SetNumThreads(1); } catch { }
-
+        int frozenFrameCount = 0;
         try
         {
             while (_running)
@@ -273,45 +270,67 @@ public sealed class BlackBoxCameraMonitor : IDisposable
                 long frameStartMs = Environment.TickCount64;
                 try
                 {
-                    if (_needRebuild && detector != null)
+                    if (detector == null || _needRebuild)
                     {
-                        try { detector.Dispose(); } catch { }
-                        detector = null;
                         _needRebuild = false;
-                    }
-
-                    if (detector == null)
-                    {
-                        if (modelPath == null)
+                        string? path = _modelPathCache;
+                        if (string.IsNullOrEmpty(path))
                         {
-                            _available = false;
-                            SleepInterruptible(2000);
-                            continue;
+                            var candidates = new System.Collections.Generic.List<string>();
+                            string baseDir = AppContext.BaseDirectory;
+                            candidates.Add(System.IO.Path.Combine(baseDir, "Plugins", "Alife.BlackBoxSuite", "models", "face_detection_yunet_2023mar.onnx"));
+                            candidates.Add(System.IO.Path.Combine(baseDir, "Storage", "Plugins", "Alife.BlackBoxSuite", "models", "face_detection_yunet_2023mar.onnx"));
+                            foreach (var c in candidates) { if (System.IO.File.Exists(c)) { path = c; break; } }
+                            _modelPathCache = path;
                         }
-                        detector = FaceDetectorYN.Create(modelPath, "", new Size(640, 480), (float)_scoreThreshold, 0.3f, 5000);
-                    }
-
-                    // 【看门狗设备初始化与重连探针】：DirectShow 单例独占保护
-                    if (cap == null)
-                    {
-                        int camCount = QueryCameraCount();
-                        if (camCount >= 0 && _deviceIndex >= camCount)
+                        if (string.IsNullOrEmpty(path))
                         {
+                            ClearLatestFrame();
                             _available = false;
                             _hasFace = false;
                             _faceCount = 0;
-                            SleepInterruptible(backoffMs);
-                            backoffMs = Math.Min(backoffMs + 500, 2500); // 严格封顶在 2.5 秒内，杜绝 30 秒永久假死
+                            SleepInterruptible(2000);
+                            continue;
+                        }
+                        try { detector?.Dispose(); } catch { }
+                        detector = FaceDetectorYN.Create(path, "", new Size(640, 480), (float)_scoreThreshold, 0.3f, 5000);
+                    }
+
+                    if (cap == null || !cap.IsOpened())
+                    {
+                        if (cap != null) { try { cap.Dispose(); } catch { } cap = null; }
+                        prevGraySmall?.Dispose();
+                        prevGraySmall = null;
+                        frozenFrameCount = 0;
+
+                        int camCount = QueryCameraCount();
+                        if (camCount == 0 || (camCount > 0 && _deviceIndex >= camCount))
+                        {
+                            ClearLatestFrame();
+                            _available = false;
+                            _hasFace = false;
+                            _faceCount = 0;
+                            SleepInterruptible(2000);
                             continue;
                         }
 
+                        if (!_running) break;
+
                         VideoCapture? c = null;
-                        try { c = new VideoCapture(_deviceIndex, VideoCaptureAPIs.DSHOW); } catch { c = null; }
+                        try { c = new VideoCapture(_deviceIndex, VideoCaptureAPIs.MSMF); } catch { c = null; }
                         bool opened = c != null && c.IsOpened();
                         if (!opened)
                         {
                             try { c?.Dispose(); } catch { }
                             c = null;
+                            try { c = new VideoCapture(_deviceIndex, VideoCaptureAPIs.ANY); } catch { c = null; }
+                            opened = c != null && c.IsOpened();
+                        }
+                        if (!opened)
+                        {
+                            try { c?.Dispose(); } catch { }
+                            c = null;
+                            ClearLatestFrame();
                             _available = false;
                             _hasFace = false;
                             _faceCount = 0;
@@ -320,11 +339,28 @@ public sealed class BlackBoxCameraMonitor : IDisposable
                             continue;
                         }
 
-                        c.Set(VideoCaptureProperties.FrameWidth, 640);
+                        c!.Set(VideoCaptureProperties.FrameWidth, 640);
                         c.Set(VideoCaptureProperties.FrameHeight, 480);
+
+                        // 预热丢弃刚开流时的前几帧未完成自动曝光暗帧
+                        using (var warm = new Mat())
+                        {
+                            for (int w = 0; w < 6 && _running; w++)
+                            {
+                                if (!c.Read(warm) || warm.Empty())
+                                {
+                                    SleepInterruptible(40);
+                                    continue;
+                                }
+                                if (w >= 3 && Cv2.Mean(warm).Val0 >= 12.0) break;
+                                SleepInterruptible(30);
+                            }
+                        }
+
                         cap = c;
                         backoffMs = 500;
                         consecutiveReadFails = 0;
+                        frozenFrameCount = 0;
                     }
 
                     using (var frame = new Mat())
@@ -334,9 +370,13 @@ public sealed class BlackBoxCameraMonitor : IDisposable
                             consecutiveReadFails++;
                             if (consecutiveReadFails >= 3)
                             {
-                                // 连续 3 次读帧失败，判定为设备被外部独占抢占或物理断连，触发看门狗优雅释放与重置
+                                // 连续 3 次读帧失败，清理旧帧并触发看门狗优雅释放与重置
+                                ClearLatestFrame();
                                 try { cap.Dispose(); } catch { }
                                 cap = null;
+                                prevGraySmall?.Dispose();
+                                prevGraySmall = null;
+                                frozenFrameCount = 0;
                                 _available = false;
                                 _hasFace = false;
                                 _faceCount = 0;
@@ -351,7 +391,56 @@ public sealed class BlackBoxCameraMonitor : IDisposable
                             continue;
                         }
 
-                        // 成功读取有效帧：看门狗状态毫秒级满血自愈复位
+                        // 检测是否陷入驱动层死帧/零差值假画面
+                        bool streamFrozen = false;
+                        using (var resizedSmall = new Mat())
+                        using (var graySmall = new Mat())
+                        {
+                            Cv2.Resize(frame, resizedSmall, new Size(64, 48));
+                            Cv2.CvtColor(resizedSmall, graySmall, ColorConversionCodes.BGR2GRAY);
+                            double meanLuma = Cv2.Mean(graySmall).Val0;
+                            if (prevGraySmall != null && !prevGraySmall.Empty())
+                            {
+                                using (var diffMat = new Mat())
+                                {
+                                    Cv2.Absdiff(graySmall, prevGraySmall, diffMat);
+                                    double meanDiff = Cv2.Mean(diffMat).Val0;
+                                    if (meanDiff < 0.005 || (meanLuma < 1.5 && meanDiff < 0.02))
+                                    {
+                                        frozenFrameCount++;
+                                    }
+                                    else
+                                    {
+                                        frozenFrameCount = 0;
+                                    }
+                                }
+                            }
+                            prevGraySmall?.Dispose();
+                            prevGraySmall = graySmall.Clone();
+                            if (frozenFrameCount >= 20)
+                            {
+                                streamFrozen = true;
+                            }
+                        }
+
+                        if (streamFrozen)
+                        {
+                            ClearLatestFrame();
+                            try { cap.Dispose(); } catch { }
+                            cap = null;
+                            prevGraySmall?.Dispose();
+                            prevGraySmall = null;
+                            frozenFrameCount = 0;
+                            consecutiveReadFails = 0;
+                            _available = false;
+                            _hasFace = false;
+                            _faceCount = 0;
+                            SleepInterruptible(backoffMs);
+                            backoffMs = Math.Min(backoffMs + 500, 2500);
+                            continue;
+                        }
+
+                        // 成功读取有效活跃帧：看门狗状态毫秒级满血自愈复位
                         consecutiveReadFails = 0;
                         backoffMs = 500;
                         _available = true;
@@ -376,11 +465,15 @@ public sealed class BlackBoxCameraMonitor : IDisposable
                 }
                 catch
                 {
+                    ClearLatestFrame();
                     _available = false;
                     _hasFace = false;
                     _faceCount = 0;
                     try { cap?.Dispose(); } catch { }
                     cap = null;
+                    prevGraySmall?.Dispose();
+                    prevGraySmall = null;
+                    frozenFrameCount = 0;
                     consecutiveReadFails = 0;
                     SleepInterruptible(backoffMs);
                     backoffMs = Math.Min(backoffMs + 500, 2500);
@@ -394,10 +487,13 @@ public sealed class BlackBoxCameraMonitor : IDisposable
         }
         finally
         {
+            ClearLatestFrame();
             try { cap?.Dispose(); } catch { }
             try { detector?.Dispose(); } catch { }
+            try { prevGraySmall?.Dispose(); } catch { }
             cap = null;
             detector = null;
+            prevGraySmall = null;
             _available = false;
             _hasFace = false;
             _faceCount = 0;

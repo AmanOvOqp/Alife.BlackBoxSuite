@@ -20,6 +20,8 @@ public partial class BlackBoxEngine
     // 4. 声卡与进程级音频会话状态 (Module 5 & Upgrade 6)
     private bool _isAudioPlaying = false;
     private DateTime _audioStateStart = DateTime.Now;
+    private DateTime _lastAudioSoundTime = DateTime.MinValue;
+    private DateTime _lastAudioSessionQueryTime = DateTime.MinValue;
     private float _lastPeak = 0f;
     private float _audioStateMaxPeak = 0f;
     private string _activeAudioProcessesSummary = string.Empty;
@@ -38,35 +40,71 @@ public partial class BlackBoxEngine
     private void CheckAudioPeak()
     {
         float peak = AudioMeterNative.GetMasterPeak();
-        _lastPeak = peak;
-        bool isPlaying = peak >= _config.AudioPeakThreshold;
+        bool hasSound = peak >= _config.AudioPeakThreshold;
         DateTime now = DateTime.Now;
+        int graceSeconds = Math.Max(5, _config.AudioFilterDurationSeconds);
 
-        if (isPlaying)
+        // 会话兜底：主峰值不达标时，若存在处于 Active 状态且有非零峰值的进程级音频会话，也判为有声。
+        // 解决蓝牙耳机休眠、端点 meter 恒 0、极低音量语音被阈值卡死等误判无声场景。
+        if (!hasSound)
         {
-            var activeSessions = AudioMeterNative.GetActiveAudioSessions(_config.AudioPeakThreshold * 0.5f);
-            if (activeSessions.Count > 0)
+            try
             {
-                _activeAudioProcessesSummary = string.Join(", ", activeSessions.Select(s => $"{s.ProcessName}({s.Peak:F2})"));
+                float sessionFloor = Math.Max(0.001f, _config.AudioPeakThreshold * 0.05f);
+                var probe = AudioMeterNative.GetActiveAudioSessions(sessionFloor);
+                if (probe != null && probe.Count > 0)
+                {
+                    float sessionMax = 0f;
+                    foreach (var sk in probe) if (sk.Peak > sessionMax) sessionMax = sk.Peak;
+                    if (sessionMax >= sessionFloor)
+                    {
+                        hasSound = true;
+                        if (sessionMax > peak) peak = sessionMax;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        if (hasSound)
+        {
+            _lastAudioSoundTime = now;
+            _lastPeak = peak;
+
+            if (string.IsNullOrEmpty(_activeAudioProcessesSummary) ||
+                (now - _lastAudioSessionQueryTime).TotalSeconds >= Math.Max(2, _config.AudioCheckIntervalSeconds))
+            {
+                _lastAudioSessionQueryTime = now;
+                var activeSessions = AudioMeterNative.GetActiveAudioSessions(_config.AudioPeakThreshold * 0.5f);
+                if (activeSessions.Count > 0)
+                {
+                    _activeAudioProcessesSummary = string.Join(", ", activeSessions.Select(s => $"{s.ProcessName}({s.Peak:F2})"));
+                }
+            }
+
+            if (!_isAudioPlaying)
+            {
+                _isAudioPlaying = true;
+                _audioStateStart = now;
+                _audioStateMaxPeak = peak;
+            }
+            else if (peak > _audioStateMaxPeak)
+            {
+                _audioStateMaxPeak = peak;
             }
         }
         else
         {
-            _activeAudioProcessesSummary = string.Empty;
-        }
-
-        if (_isAudioPlaying)
-        {
-            if (isPlaying)
+            if (_isAudioPlaying)
             {
-                if (peak > _audioStateMaxPeak)
+                double silenceElapsed = (now - _lastAudioSoundTime).TotalSeconds;
+                if (silenceElapsed < graceSeconds)
                 {
-                    _audioStateMaxPeak = peak;
+                    // 讲课气口/句间短暂停顿宽限期内，维持发声状态与最近有效摘要，避免瞬时误判静音
+                    return;
                 }
-            }
-            else
-            {
-                double dur = (now - _audioStateStart).TotalSeconds;
+
+                double dur = Math.Max(0, (_lastAudioSoundTime - _audioStateStart).TotalSeconds);
                 int filterDur = Math.Max(1, _config.AudioFilterDurationSeconds);
                 if (dur >= filterDur)
                 {
@@ -81,16 +119,14 @@ public partial class BlackBoxEngine
                 }
 
                 _isAudioPlaying = false;
+                _lastPeak = 0f;
                 _audioStateMaxPeak = 0f;
+                _activeAudioProcessesSummary = string.Empty;
             }
-        }
-        else
-        {
-            if (isPlaying)
+            else
             {
-                _isAudioPlaying = true;
-                _audioStateStart = now;
-                _audioStateMaxPeak = peak;
+                _lastPeak = 0f;
+                _activeAudioProcessesSummary = string.Empty;
             }
         }
     }
@@ -137,6 +173,13 @@ internal static class AudioMeterNative
     {
         int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr ppDevices);
         int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
+    }
+
+    [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceCollection
+    {
+        int GetCount(out int pCount);
+        int Item(int nDevice, out IMMDevice ppDevice);
     }
 
     [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -190,31 +233,82 @@ internal static class AudioMeterNative
 
     public static float GetMasterPeak()
     {
-        IMMDevice? dev = null;
-        object? meterObj = null;
+        // 多端点扫描：不再只读角色0默认端点，遍历所有活动输出端点取最大峰值，
+        // 避免蓝牙耳机休眠/端点切换/默认端点 meter 恒 0 时误判为无声。
+        float bestPeak = 0f;
+        IMMDeviceCollection? col = null;
         try
         {
             var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
-            int hr = enumerator.GetDefaultAudioEndpoint(0, 0, out dev);
-            if (hr != 0 || dev == null) return 0f;
+            int hr = enumerator.EnumAudioEndpoints(0, 1, out IntPtr colPtr); // eRender(0), DEVICE_STATE_ACTIVE(1)
+            if (hr == 0 && colPtr != IntPtr.Zero)
+            {
+                col = (IMMDeviceCollection)Marshal.GetObjectForIUnknown(colPtr);
+                if (col.GetCount(out int cnt) == 0 && cnt > 0)
+                {
+                    for (int i = 0; i < cnt; i++)
+                    {
+                        IMMDevice? d = null;
+                        object? mo = null;
+                        try
+                        {
+                            if (col.Item(i, out d) == 0 && d != null)
+                            {
+                                Guid iid = typeof(IAudioMeterInformation).GUID;
+                                if (d.Activate(ref iid, 1, IntPtr.Zero, out mo) == 0 && mo != null)
+                                {
+                                    var meter = (IAudioMeterInformation)mo;
+                                    meter.GetPeakValue(out float pk);
+                                    if (pk > bestPeak) bestPeak = pk;
+                                }
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (mo != null && Marshal.IsComObject(mo)) Marshal.ReleaseComObject(mo);
+                            if (d != null && Marshal.IsComObject(d)) Marshal.ReleaseComObject(d);
+                        }
+                    }
+                }
+                if (colPtr != IntPtr.Zero) Marshal.Release(colPtr);
+            }
 
-            Guid iid = typeof(IAudioMeterInformation).GUID;
-            hr = dev.Activate(ref iid, 1, IntPtr.Zero, out meterObj);
-            if (hr != 0 || meterObj == null) return 0f;
-
-            var meter = (IAudioMeterInformation)meterObj;
-            meter.GetPeakValue(out float peak);
-            return peak;
+            // 回退：多端点拿不到峰值时退回默认端点，保住老路径不退化
+            if (bestPeak <= 0f)
+            {
+                IMMDevice? def = null;
+                object? meterObj = null;
+                try
+                {
+                    if (enumerator.GetDefaultAudioEndpoint(0, 0, out def) == 0 && def != null)
+                    {
+                        Guid iid = typeof(IAudioMeterInformation).GUID;
+                        if (def.Activate(ref iid, 1, IntPtr.Zero, out meterObj) == 0 && meterObj != null)
+                        {
+                            var meter = (IAudioMeterInformation)meterObj;
+                            meter.GetPeakValue(out float pk);
+                            bestPeak = pk;
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (meterObj != null && Marshal.IsComObject(meterObj)) Marshal.ReleaseComObject(meterObj);
+                    if (def != null && Marshal.IsComObject(def)) Marshal.ReleaseComObject(def);
+                }
+            }
         }
         catch
         {
-            return 0f;
+            // 完全失败时返回 0，交给上层会话兜底
         }
         finally
         {
-            if (meterObj != null && Marshal.IsComObject(meterObj)) Marshal.ReleaseComObject(meterObj);
-            if (dev != null && Marshal.IsComObject(dev)) Marshal.ReleaseComObject(dev);
+            if (col != null && Marshal.IsComObject(col)) Marshal.ReleaseComObject(col);
         }
+        return bestPeak;
     }
 
     public static List<(uint Pid, string ProcessName, string MainWindowTitle, float Peak)> GetActiveAudioSessions(float minPeak = 0.01f)
@@ -484,7 +578,7 @@ internal static class MediaDetectorNative
         {
             try
             {
-                string[] mediaProcesses = { "cloudmusic", "qqmusic", "kugou", "potplayer", "vlc", "foobar2000" };
+                string[] mediaProcesses = { "mpv", "cloudmusic", "qqmusic", "kugou", "potplayer", "vlc", "foobar2000" };
                 foreach (var name in mediaProcesses)
                 {
                     var procs = Process.GetProcessesByName(name);
