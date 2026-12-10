@@ -164,6 +164,23 @@ public partial class BlackBoxEngine
 #region 原生 COM 声卡、进程级会话峰值、SMTC 媒体与外设辅助类
 internal static class AudioMeterNative
 {
+    public static (string Id, string Name) GetDefaultEndpointInfo()
+    {
+        IMMDevice? dev = null;
+        try
+        {
+            var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
+            int hr = enumerator.GetDefaultAudioEndpoint(0, 0, out dev);
+            if (hr != 0 || dev == null) return (string.Empty, string.Empty);
+            dev.GetId(out string id);
+            if (string.IsNullOrEmpty(id)) return (string.Empty, string.Empty);
+            string friendly = AudioMeterNativeHelper.LookupEndpointNameFromRegistry(id);
+            return (id, string.IsNullOrEmpty(friendly) ? id : friendly);
+        }
+        catch { return (string.Empty, string.Empty); }
+        finally { if (dev != null && Marshal.IsComObject(dev)) Marshal.ReleaseComObject(dev); }
+    }
+
     [ComImport]
     [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
     private class MMDeviceEnumeratorComObject { }

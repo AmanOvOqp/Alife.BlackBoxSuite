@@ -259,52 +259,12 @@ internal static class DeviceDetectorNative
 
 internal static class AudioMeterNativeHelper
 {
-    [ComImport]
-    [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-    public class MMDeviceEnumeratorComObject { }
-
-    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    public interface IMMDeviceEnumerator
-    {
-        int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr ppDevices);
-        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
-    }
-
-    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    public interface IMMDevice
-    {
-        int Activate(ref Guid id, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object pInterface);
-        int OpenPropertyStore(int stgmAccess, out IntPtr ppProperties);
-        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
-        int GetState(out int pdwState);
-    }
-
     public static (string Id, string Name) GetDefaultEndpointIdAndName()
     {
-        IMMDevice? dev = null;
-        try
-        {
-            var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
-            int hr = enumerator.GetDefaultAudioEndpoint(0, 0, out dev);
-            if (hr != 0 || dev == null) return (string.Empty, string.Empty);
-
-            dev.GetId(out string id);
-            if (string.IsNullOrEmpty(id)) return (string.Empty, string.Empty);
-
-            string friendly = LookupEndpointNameFromRegistry(id);
-            return (id, string.IsNullOrEmpty(friendly) ? id : friendly);
-        }
-        catch
-        {
-            return (string.Empty, string.Empty);
-        }
-        finally
-        {
-            if (dev != null && Marshal.IsComObject(dev)) Marshal.ReleaseComObject(dev);
-        }
+        return AudioMeterNative.GetDefaultEndpointInfo();
     }
 
-    private static string LookupEndpointNameFromRegistry(string deviceId)
+    internal static string LookupEndpointNameFromRegistry(string deviceId)
     {
         try
         {
